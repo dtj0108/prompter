@@ -66,6 +66,12 @@ final class HotkeyMonitor {
     }
 
     private var state: State = .idle
+    /// Off while the headless self-test drives synthetic events, so it never
+    /// writes fake trigger lines into the user's prompter.log.
+    nonisolated(unsafe) private static var loggingEnabled = true
+    private static func log(_ message: String) {
+        if loggingEnabled { Log.write(message) }
+    }
     private var holdTimer: DispatchWorkItem?
     private var monitors: [Any] = []
 
@@ -207,7 +213,14 @@ final class HotkeyMonitor {
         case .releasing(let shortcut):
             guard !shortcut.isMouseButton else { return }
             if shortcut.isModifierOnly {
-                if code == shortcut.keyCode, !shortcut.modifierIsDown(in: event) { state = .idle }
+                guard code == shortcut.keyCode else { return }
+                state = .idle
+                // A fresh press of the same key means its release was never seen;
+                // treat it as a new trigger instead of staying stuck forever.
+                if shortcut.modifierIsDown(in: event) {
+                    Self.log("trigger: missed release of \(shortcut.shortDisplay), recovered")
+                    handleFlagsChanged(event)
+                }
             } else if !shortcut.requiredModifiersAreDown(in: event) {
                 state = .idle
             }
@@ -262,8 +275,12 @@ final class HotkeyMonitor {
                 state = .idle
                 onAbort?()
             }
-        case .releasing:
-            return
+        case .releasing(let shortcut):
+            // A fresh press of the same shortcut means its key-up was never seen.
+            guard !event.isARepeat, shortcut.matchesKeyDown(event) else { return }
+            Self.log("trigger: missed release of \(shortcut.shortDisplay), recovered")
+            state = .idle
+            handleKeyDown(event)
         }
     }
 
@@ -308,18 +325,32 @@ final class HotkeyMonitor {
 
         case .active(_, let shortcut):
             guard shortcut.isMouseButton else { return }
-            guard !shortcut.matchesMouseButton(event) else { return }
+            if shortcut.matchesMouseButton(event) {
+                // The button went down again, so its release was never seen. Finish the
+                // held recording now rather than leaving it running with no way out.
+                Self.log("trigger: missed release of \(shortcut.shortDisplay), finishing")
+                state = .releasing(shortcut: shortcut)
+                onCommit?()
+                return
+            }
             state = .idle
             onAbort?()
 
         case .latched(let mode, let shortcut):
             if let finishing = stoppingShortcuts(for: mode, startedWith: shortcut).first(where: { $0.matchesMouseButton(event) }) {
+                Self.log("trigger: \(finishing.shortDisplay) finished hands-free")
                 state = .releasing(shortcut: finishing)
                 onCommit?()
             }
 
-        case .releasing:
-            return
+        case .releasing(let shortcut):
+            // A new press of the same button means its mouse-up was never seen
+            // (another app or a mouse utility swallowed it). Before this, the
+            // monitor stayed in .releasing and every later click was ignored.
+            guard shortcut.matchesMouseButton(event) else { return }
+            Self.log("trigger: missed release of \(shortcut.shortDisplay), recovered")
+            state = .idle
+            handleMouseDown(event)
         }
     }
 
@@ -345,9 +376,11 @@ final class HotkeyMonitor {
     private func completeTap(mode: DictationMode, shortcut: HotkeyShortcut) {
         holdTimer?.cancel()
         if configProvider().tapToLockEnabled {
+            Self.log("trigger: \(shortcut.shortDisplay) tap, hands-free start")
             state = .latched(mode: mode, shortcut: shortcut)
             onBegin?(mode, true)
         } else {
+            Self.log("trigger: \(shortcut.shortDisplay) tap ignored (tap to lock is off)")
             state = .idle
         }
     }
@@ -359,6 +392,7 @@ final class HotkeyMonitor {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             if case .pending(let mode, let shortcut) = self.state {
+                Self.log("trigger: \(shortcut.shortDisplay) held, push-to-talk start")
                 self.state = .active(mode: mode, shortcut: shortcut)
                 self.onBegin?(mode, false)
             }
@@ -370,6 +404,8 @@ final class HotkeyMonitor {
     /// Deterministic headless coverage for mouse-shortcut persistence and the
     /// two live transitions that finish a held or hands-free recording.
     static func verifyAuxiliaryMouseButtonHandling() -> Bool {
+        loggingEnabled = false
+        defer { loggingEnabled = true }
         let middle = HotkeyShortcut(mouseButtonNumber: 2)
         let side = HotkeyShortcut(mouseButtonNumber: 3)
         guard middle.storedValue == "mouse:2",
@@ -399,7 +435,44 @@ final class HotkeyMonitor {
 
         monitor.state = .active(mode: .dictate, shortcut: side)
         monitor.handleMouseUp(otherUp)
-        return commits == 2
+        guard commits == 2 else { return false }
+
+        // Begin paths: a quick middle click starts hands-free.
+        guard let middleDown = syntheticMouseEvent(type: .otherMouseDown, buttonNumber: 2),
+              let middleUp = syntheticMouseEvent(type: .otherMouseUp, buttonNumber: 2) else { return false }
+        var config = Config()
+        config.dictationHotkey = middle.storedValue
+        config.tapToLockEnabled = true
+        let starter = HotkeyMonitor(configProvider: { config })
+        var begins = 0
+        var finishes = 0
+        starter.onBegin = { _, _ in begins += 1 }
+        starter.onCommit = { finishes += 1 }
+        starter.handleMouseDown(middleDown)
+        starter.handleMouseUp(middleUp)
+        guard begins == 1, case .latched = starter.state else { return false }
+
+        // The app refused that start (still finishing the last one, paused, ...)
+        // and reset the monitor. The very next click must start, not "finish".
+        starter.resetState()
+        starter.handleMouseDown(middleDown)
+        starter.handleMouseUp(middleUp)
+        guard begins == 2, finishes == 0 else { return false }
+
+        // A finishing click whose mouse-up never arrives must not kill the trigger.
+        starter.handleMouseDown(middleDown)
+        guard finishes == 1, case .releasing = starter.state else { return false }
+        starter.handleMouseDown(middleDown)
+        starter.handleMouseUp(middleUp)
+        guard begins == 3 else { return false }
+
+        // A held recording whose mouse-up was missed finishes on the next press.
+        starter.state = .active(mode: .dictate, shortcut: middle)
+        starter.handleMouseDown(middleDown)
+        guard finishes == 2, case .releasing = starter.state else { return false }
+        starter.handleMouseUp(middleUp)
+        guard case .idle = starter.state else { return false }
+        return true
     }
 
     private static func syntheticMouseEvent(type: CGEventType, buttonNumber: Int) -> NSEvent? {

@@ -57,27 +57,39 @@ final class DictationController {
     }
 
     private func beginSession(mode: DictationMode, handsFree: Bool = false) {
-        guard !hotkeySelectionActive else { return }
+        // Every refusal below must reset the trigger. Otherwise a refused tap leaves
+        // the hotkey monitor "hands-free" with no recording, and the next click is
+        // silently spent finishing nothing — the trigger looks like it doesn't work.
+        func refuse(_ reason: String) {
+            Log.write("dictation start refused: \(reason)")
+            hotkeys.resetState()
+        }
+        guard !hotkeySelectionActive else { return refuse("recording a new shortcut") }
         guard AmbitiousAuthManager.shared.isSignedIn else {
+            refuse("signed out")
             HUD.shared.flash(.failure("Sign in with Ambitious to use Ambitious Prompts"), for: 3.5)
             WindowRouter.shared.openOnboarding(startStep: .signIn)
             return
         }
         guard !isPaused else {
+            refuse("paused")
             HUD.shared.flash(.failure("Ambitious Prompts is paused"))
             return
         }
         guard !busy else {
+            refuse("still finishing the last one")
             HUD.shared.flash(.failure("Still finishing the last one…"))
             return
         }
         guard session == nil else { return }
         guard !OpenAICredentials.currentAPIKey().isEmpty else {
+            refuse("no OpenAI key")
             HUD.shared.flash(.failure("Add your OpenAI key in Settings → API Keys"), for: 4)
             WindowRouter.shared.openSettings()
             return
         }
         guard Recorder.micAuthorized() else {
+            refuse("microphone not allowed")
             Task {
                 if !(await Recorder.requestMicAccess()) {
                     HUD.shared.flash(.failure("Grant microphone access in Settings"))
@@ -153,6 +165,7 @@ final class DictationController {
         recorder.onBuffer = nil
         playSound("Tink")
         if audioSec < 0.35 && !wasInterrupted && current.engine.availableText.isEmpty {
+            Log.write("dictation discarded: \(String(format: "%.2f", audioSec)) s is too short")
             current.engine.cancel()
             current.liveText?.cancel()
             busy = false
